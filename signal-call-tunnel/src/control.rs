@@ -12,7 +12,7 @@ use crate::platform::PlatformEvent;
 /// Messages parsed from the parent process.
 #[derive(Debug)]
 pub enum ControlMessage {
-    CreateOutgoingCall { call_id: u64, peer_id: String },
+    CreateOutgoingCall { call_id: u64, peer_id: String, video: bool },
     Proceed { call_id: u64, ice_servers: Vec<IceServerConfig>, hide_ip: bool },
     ReceivedOffer {
         call_id: u64,
@@ -32,6 +32,7 @@ pub enum ControlMessage {
     ReceivedIce { candidates: Vec<Vec<u8>>, sender_device_id: u32 },
     Accept,
     Hangup,
+    SetVideoEnabled { enabled: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,9 @@ pub fn parse_message(line: &str) -> Result<ControlMessage> {
         "createOutgoingCall" => Ok(ControlMessage::CreateOutgoingCall {
             call_id: v["callId"].as_u64().unwrap_or(0),
             peer_id: v["peerId"].as_str().unwrap_or("").to_string(),
+            video: v["callMediaType"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("video")),
         }),
         "proceed" => {
             let ice_servers = if let Some(servers) = v["iceServers"].as_array() {
@@ -120,6 +124,9 @@ pub fn parse_message(line: &str) -> Result<ControlMessage> {
         }
         "accept" => Ok(ControlMessage::Accept),
         "hangup" => Ok(ControlMessage::Hangup),
+        "setVideoEnabled" => Ok(ControlMessage::SetVideoEnabled {
+            enabled: v["enabled"].as_bool().unwrap_or(false),
+        }),
         _ => bail!("unknown message type: {}", msg_type),
     }
 }
@@ -163,11 +170,21 @@ mod tests {
         )
         .unwrap();
         match msg {
-            ControlMessage::CreateOutgoingCall { call_id, peer_id } => {
+            ControlMessage::CreateOutgoingCall { call_id, peer_id, video } => {
                 assert_eq!(call_id, 42);
                 assert_eq!(peer_id, "abc-def");
+                assert!(!video);
             }
             _ => panic!("expected CreateOutgoingCall, got {:?}", msg),
+        }
+    }
+
+    #[test]
+    fn parse_set_video_enabled() {
+        let msg = parse_message(r#"{"type":"setVideoEnabled","enabled":true}"#).unwrap();
+        match msg {
+            ControlMessage::SetVideoEnabled { enabled } => assert!(enabled),
+            _ => panic!("expected SetVideoEnabled, got {:?}", msg),
         }
     }
 
@@ -296,7 +313,7 @@ mod tests {
         let json = r#"{"type":"receivedIce","candidates":["AQID","BAUG"]}"#;
         let msg = parse_message(json).unwrap();
         match msg {
-            ControlMessage::ReceivedIce { candidates } => {
+            ControlMessage::ReceivedIce { candidates, .. } => {
                 assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0], vec![1, 2, 3]);
                 assert_eq!(candidates[1], vec![4, 5, 6]);
@@ -309,7 +326,7 @@ mod tests {
     fn parse_received_ice_empty() {
         let msg = parse_message(r#"{"type":"receivedIce","candidates":[]}"#).unwrap();
         match msg {
-            ControlMessage::ReceivedIce { candidates } => {
+            ControlMessage::ReceivedIce { candidates, .. } => {
                 assert!(candidates.is_empty());
             }
             _ => panic!("expected ReceivedIce, got {:?}", msg),
@@ -355,6 +372,7 @@ pub fn start_control_channel(
     stdin_reader: BufReader<std::io::Stdin>,
     input_device_name: &str,
     output_device_name: &str,
+    video_device_name: Option<&str>,
 ) -> Result<ControlChannel> {
     let (msg_sender, msg_receiver) = mpsc::channel::<ControlMessage>();
     let (write_sender, write_receiver) = mpsc::channel::<String>();
@@ -362,11 +380,17 @@ pub fn start_control_channel(
         sender: write_sender,
     };
 
-    // Send ready message on stdout
-    let ready_msg = format!(
-        r#"{{"type":"ready","inputDeviceName":"{}","outputDeviceName":"{}"}}"#,
-        input_device_name, output_device_name
-    );
+    // Send ready message on stdout (include videoDeviceName only when pipe video is enabled)
+    let ready_msg = match video_device_name {
+        Some(video_name) => format!(
+            r#"{{"type":"ready","inputDeviceName":"{}","outputDeviceName":"{}","videoDeviceName":"{}"}}"#,
+            input_device_name, output_device_name, video_name
+        ),
+        None => format!(
+            r#"{{"type":"ready","inputDeviceName":"{}","outputDeviceName":"{}"}}"#,
+            input_device_name, output_device_name
+        ),
+    };
     writer.send_line(&ready_msg);
 
     // Spawn stdout writer thread

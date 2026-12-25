@@ -2,6 +2,7 @@ mod config;
 mod control;
 mod platform;
 mod pipe_audio;
+mod pipe_video;
 
 use std::io::BufRead;
 use std::io::BufReader;
@@ -11,7 +12,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 
 use ringrtc::common::{CallConfig, CallId, CallMediaType, DataMode, DeviceId};
 use ringrtc::core::{call_manager::CallManager, signaling};
@@ -19,13 +20,14 @@ use ringrtc::lite::http;
 use ringrtc::native::{NativeCallContext, NativePlatform, PeerId};
 use ringrtc::virtual_audio::VirtualAudioDevicePair;
 use ringrtc::webrtc::{
-    media::{VideoFrame, VideoSink},
+    media::{VideoFrame, VideoSink, VideoTrack},
     peer_connection_factory::{AudioBackend, AudioConfig, IceServer, PeerConnectionFactory},
 };
 
-use crate::config::{AudioMode, Config};
+use crate::config::{AudioMode, Config, VideoMode};
 use crate::control::{ControlMessage, start_control_channel};
 use crate::pipe_audio::PipeAudioDevice;
+use crate::pipe_video::PipeVideoSender;
 use crate::platform::{
     PlatformEvent, TunnelGroupHandler, TunnelSignalingSender, TunnelStateHandler,
 };
@@ -143,11 +145,33 @@ fn main() -> Result<()> {
             }
         };
 
+    let video_mode = config.resolve_video_mode();
+    let (video_width, video_height, video_fps) = config.resolve_video_params();
+    let video_report = match video_mode {
+        VideoMode::Pipe => {
+            let path = config.pipe_video_socket_path();
+            info!(
+                "Video mode: pipe (socket {}, {}x{} @ {} fps)",
+                path.display(),
+                video_width,
+                video_height,
+                video_fps
+            );
+            Some(format!("unix:{}", path.display()))
+        }
+        VideoMode::None => None,
+    };
+
     // Channel for platform events (signaling + state changes)
     let (event_sender, event_receiver) = mpsc::channel::<PlatformEvent>();
 
     // Start control channel (stdin for commands, stdout for events)
-    let control = start_control_channel(stdin_reader, &input_report, &output_report)?;
+    let control = start_control_channel(
+        stdin_reader,
+        &input_report,
+        &output_report,
+        video_report.as_deref(),
+    )?;
 
     // Show WebRTC logs while debugging
     #[cfg(debug_assertions)]
@@ -239,19 +263,81 @@ fn main() -> Result<()> {
     let terminate = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&terminate))?;
 
+    let call_connected = Arc::new(AtomicBool::new(false));
+    let video_peer_connected = Arc::new(AtomicBool::new(false));
+    let mut active_video_track: Option<VideoTrack> = None;
+    let mut _video_sender: Option<PipeVideoSender> = None;
+    let mut video_enabled_sent = false;
+    let mut manual_video_override: Option<bool> = None;
+
     // Spawn a thread to forward platform events to control channel
     let control_writer = control.writer.clone();
+    let call_connected_evt = Arc::clone(&call_connected);
     std::thread::spawn(move || {
         for event in event_receiver {
+            if let PlatformEvent::StateChange { ref state, .. } = event {
+                if state == "Connected" {
+                    call_connected_evt.store(true, Ordering::SeqCst);
+                } else if state == "Ended" || state == "Rejected" {
+                    call_connected_evt.store(false, Ordering::SeqCst);
+                }
+            }
             control_writer.send_event(&event);
         }
     });
+
+    // Helper: push outgoing video track + SenderStatus transition when state changes.
+    let sync_video_state = |connected: bool,
+                                peer_up: bool,
+                                manual: Option<bool>,
+                                track: &Option<VideoTrack>,
+                                cm: &mut CallManager<NativePlatform>,
+                                last_sent: &mut bool| {
+        let want = if !connected {
+            false
+        } else {
+            manual.unwrap_or(peer_up)
+        };
+        if want == *last_sent {
+            return;
+        }
+        if let Some(t) = track {
+            t.set_enabled(want);
+        }
+        if connected {
+            match cm.active_connection() {
+                Ok(mut conn) => {
+                    let status = signaling::SenderStatus {
+                        video_enabled: Some(want),
+                        ..Default::default()
+                    };
+                    if let Err(e) = conn.update_sender_status(status) {
+                        warn!("pipe video: failed to update sender status (video={}): {}", want, e);
+                    } else {
+                        info!("pipe video: set outgoing video enabled={}", want);
+                    }
+                }
+                Err(e) => warn!("pipe video: no active connection for video status update: {}", e),
+            }
+        }
+        *last_sent = want;
+    };
 
     // Main event loop: process control messages
     loop {
         if terminate.load(Ordering::Relaxed) {
             info!("Received SIGTERM, exiting cleanly");
             break;
+        }
+        if video_mode == VideoMode::Pipe || manual_video_override.is_some() {
+            sync_video_state(
+                call_connected.load(Ordering::SeqCst),
+                video_peer_connected.load(Ordering::SeqCst),
+                manual_video_override,
+                &active_video_track,
+                &mut call_manager,
+                &mut video_enabled_sent,
+            );
         }
         let msg = match control.msg_receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(msg) => msg,
@@ -266,15 +352,24 @@ fn main() -> Result<()> {
             ControlMessage::CreateOutgoingCall {
                 call_id: cid,
                 peer_id: pid,
+                video,
             } => {
                 let call_id = CallId::from(cid);
                 let peer_id = PeerId::from(pid.as_str());
                 active_peer_id = peer_id.clone();
-                info!("Creating outgoing call: call_id={}, peer_id={}", cid, pid);
+                let media_type = if video {
+                    CallMediaType::Video
+                } else {
+                    CallMediaType::Audio
+                };
+                info!(
+                    "Creating outgoing call: call_id={}, peer_id={}, media={:?}",
+                    cid, pid, media_type
+                );
                 call_manager.create_outgoing_call(
                     peer_id,
                     call_id,
-                    CallMediaType::Audio,
+                    media_type,
                     local_device_id,
                 );
             }
@@ -319,6 +414,30 @@ fn main() -> Result<()> {
                         }
                     };
 
+                if video_mode == VideoMode::Pipe {
+                    outgoing_video_source.adapt_output_format(
+                        video_width as u16,
+                        video_height as u16,
+                        video_fps,
+                    );
+                    match PipeVideoSender::new(
+                        config.pipe_video_socket_path(),
+                        video_width,
+                        video_height,
+                        outgoing_video_source.clone(),
+                        Arc::clone(&call_connected),
+                        Arc::clone(&video_peer_connected),
+                    ) {
+                        Ok(sender) => {
+                            _video_sender = Some(sender);
+                        }
+                        Err(e) => {
+                            error!("Failed to create pipe video sender: {}", e);
+                        }
+                    }
+                }
+                active_video_track = Some(outgoing_video_track.clone());
+
                 let call_context = NativeCallContext::new(
                     hide_ip,
                     ice_server_list,
@@ -327,9 +446,20 @@ fn main() -> Result<()> {
                     Box::new(NullVideoSink),
                 );
 
-                let call_config = CallConfig {
-                    data_mode: DataMode::Low,
-                    ..Default::default()
+                // Prefer VP8 for outgoing pipe video (lower CPU than VP9 software encode)
+                // while keeping VP9 decode enabled for incoming modern Signal clients.
+                let call_config = if video_mode == VideoMode::Pipe {
+                    CallConfig {
+                        data_mode: DataMode::Normal,
+                        enable_vp9_encode: false,
+                        enable_vp9_decode: true,
+                        ..Default::default()
+                    }
+                } else {
+                    CallConfig {
+                        data_mode: DataMode::Low,
+                        ..Default::default()
+                    }
                 };
 
                 call_manager.proceed(call_id, call_context, call_config, None);
@@ -415,6 +545,17 @@ fn main() -> Result<()> {
             ControlMessage::Accept => {
                 info!("Accepting call");
                 call_manager.accept_call(call_id);
+            }
+            ControlMessage::SetVideoEnabled { enabled } => {
+                manual_video_override = Some(enabled);
+                sync_video_state(
+                    call_connected.load(Ordering::SeqCst),
+                    video_peer_connected.load(Ordering::SeqCst),
+                    manual_video_override,
+                    &active_video_track,
+                    &mut call_manager,
+                    &mut video_enabled_sent,
+                );
             }
             ControlMessage::Hangup => {
                 info!("Hanging up");
