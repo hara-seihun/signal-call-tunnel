@@ -40,7 +40,7 @@ fn main() {
     let ringrtc_canonical = match ringrtc_dir.canonicalize() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("cargo:warning=Cannot resolve ringrtc path: {e}");
+            println!("cargo:warning=Cannot resolve ringrtc path: {e}");
             return;
         }
     };
@@ -96,7 +96,7 @@ fn apply_patch(manifest_dir: &Path, ringrtc_canonical: &Path, patch: &RingrtcPat
     let patch_canonical: PathBuf = match patch_file.canonicalize() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("cargo:warning=Cannot resolve patch path: {e}");
+            println!("cargo:warning=Cannot resolve patch path: {e}");
             return false;
         }
     };
@@ -109,18 +109,18 @@ fn apply_patch(manifest_dir: &Path, ringrtc_canonical: &Path, patch: &RingrtcPat
 
     match status {
         Ok(s) if s.success() => {
-            eprintln!("cargo:warning=Applied ringrtc {}", patch.description);
+            println!("cargo:warning=Applied ringrtc {}", patch.description);
             true
         }
         Ok(s) => {
-            eprintln!(
+            println!(
                 "cargo:warning=Failed to apply ringrtc {} (exit {})",
                 patch.description, s
             );
             false
         }
         Err(e) => {
-            eprintln!("cargo:warning=Could not run git apply: {e}");
+            println!("cargo:warning=Could not run git apply: {e}");
             false
         }
     }

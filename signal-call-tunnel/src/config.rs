@@ -14,6 +14,19 @@ pub struct Config {
     /// the tunnel falls back to the virtual-device backend.
     #[serde(default)]
     pub audio_mode: Option<String>,
+    /// Optional outgoing video backend selector (`"pipe"` or `"none"`).
+    /// When absent, `SIGNAL_CALL_TUNNEL_VIDEO_MODE` is consulted; defaults to disabled.
+    #[serde(default)]
+    pub video_mode: Option<String>,
+    /// Outgoing pipe video width in pixels (even; defaults to 640).
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// Outgoing pipe video height in pixels (even; defaults to 360).
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    /// Outgoing pipe video frame rate in fps (defaults to 10).
+    #[serde(default)]
+    pub video_fps: Option<u8>,
 }
 
 /// Which audio backend the tunnel drives for a call.
@@ -25,10 +38,29 @@ pub enum AudioMode {
     Pipe,
 }
 
+/// Which outgoing video backend the tunnel drives for a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoMode {
+    /// No outgoing video (the default).
+    None,
+    /// Raw I420 frames read from a Unix domain stream socket.
+    Pipe,
+}
+
 /// Environment variable that selects the audio backend when the config does not.
 pub const AUDIO_MODE_ENV: &str = "SIGNAL_CALL_TUNNEL_AUDIO_MODE";
+/// Environment variable that selects the outgoing video backend when the config does not.
+pub const VIDEO_MODE_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_MODE";
+/// Environment variables overriding default pipe video dimensions and frame rate.
+pub const VIDEO_WIDTH_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_WIDTH";
+pub const VIDEO_HEIGHT_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_HEIGHT";
+pub const VIDEO_FPS_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_FPS";
 /// Environment variable for the directory that holds pipe-mode sockets.
 pub const SOCKET_DIR_ENV: &str = "SIGNAL_CALL_TUNNEL_SOCKET_DIR";
+
+pub const DEFAULT_VIDEO_WIDTH: u32 = 640;
+pub const DEFAULT_VIDEO_HEIGHT: u32 = 360;
+pub const DEFAULT_VIDEO_FPS: u8 = 10;
 
 impl Config {
     /// Resolve the effective audio mode: the explicit `audio_mode` config field
@@ -55,6 +87,48 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         dir.join(format!("signal-call-{}.sock", self.call_id))
+    }
+
+    /// Resolve the effective outgoing video mode.
+    #[must_use]
+    pub fn resolve_video_mode(&self) -> VideoMode {
+        let mode = self
+            .video_mode
+            .clone()
+            .or_else(|| std::env::var(VIDEO_MODE_ENV).ok())
+            .unwrap_or_default();
+        if mode.eq_ignore_ascii_case("pipe") {
+            VideoMode::Pipe
+        } else {
+            VideoMode::None
+        }
+    }
+
+    /// Deterministic Unix socket path for outgoing pipe video.
+    #[must_use]
+    pub fn pipe_video_socket_path(&self) -> PathBuf {
+        let dir = std::env::var_os(SOCKET_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        dir.join(format!("signal-call-{}-video.sock", self.call_id))
+    }
+
+    /// Effective `(width, height, fps)` for outgoing pipe video.
+    #[must_use]
+    pub fn resolve_video_params(&self) -> (u32, u32, u8) {
+        let width = self
+            .video_width
+            .or_else(|| std::env::var(VIDEO_WIDTH_ENV).ok()?.parse().ok())
+            .unwrap_or(DEFAULT_VIDEO_WIDTH);
+        let height = self
+            .video_height
+            .or_else(|| std::env::var(VIDEO_HEIGHT_ENV).ok()?.parse().ok())
+            .unwrap_or(DEFAULT_VIDEO_HEIGHT);
+        let fps = self
+            .video_fps
+            .or_else(|| std::env::var(VIDEO_FPS_ENV).ok()?.parse().ok())
+            .unwrap_or(DEFAULT_VIDEO_FPS);
+        (width, height, fps)
     }
 }
 
@@ -135,7 +209,22 @@ mod tests {
             input_device_name: None,
             output_device_name: None,
             audio_mode: mode.map(str::to_string),
+            video_mode: None,
+            video_width: None,
+            video_height: None,
+            video_fps: None,
         }
+    }
+
+    #[test]
+    fn video_mode_and_params_defaults() {
+        let c = config_with_mode(Some("pipe"));
+        assert_eq!(c.resolve_video_mode(), VideoMode::None);
+        assert_eq!(c.resolve_video_params(), (640, 360, 10));
+        assert!(
+            c.pipe_video_socket_path()
+                .ends_with("signal-call-7-video.sock")
+        );
     }
 
     #[test]
