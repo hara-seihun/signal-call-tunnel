@@ -17,6 +17,7 @@ static IS_GROUP: AtomicBool = AtomicBool::new(false);
 static JOIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static IS_JOINED: AtomicBool = AtomicBool::new(false);
 static EVER_HAD_REMOTE: AtomicBool = AtomicBool::new(false);
+static REMOTE_READY: AtomicBool = AtomicBool::new(false);
 static ALONE: AtomicBool = AtomicBool::new(false);
 static FOCUS_DEMUX: AtomicU32 = AtomicU32::new(NO_FOCUS);
 static VIDEO_WANTED: Mutex<Option<Vec<u32>>> = Mutex::new(None);
@@ -36,6 +37,7 @@ pub fn mark_group_mode() {
     JOIN_REQUESTED.store(false, Ordering::SeqCst);
     IS_JOINED.store(false, Ordering::SeqCst);
     EVER_HAD_REMOTE.store(false, Ordering::SeqCst);
+    REMOTE_READY.store(false, Ordering::SeqCst);
     FOCUS_DEMUX.store(NO_FOCUS, Ordering::SeqCst);
     *VIDEO_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -63,6 +65,11 @@ pub fn set_joined(joined: bool) {
 
 pub fn is_joined() -> bool {
     IS_JOINED.load(Ordering::SeqCst)
+}
+
+/// True once at least one remote participant has completed media key exchange.
+pub fn has_ready_remote() -> bool {
+    REMOTE_READY.load(Ordering::SeqCst)
 }
 
 /// True once the SFU reports zero other participants after at least one remote joined.
@@ -115,6 +122,7 @@ pub fn on_devices_changed(devices: &[RemoteDeviceState]) -> ParticipantsSnapshot
     if !devices.is_empty() {
         EVER_HAD_REMOTE.store(true, Ordering::SeqCst);
     }
+    REMOTE_READY.store(devices.iter().any(|d| d.media_keys_received), Ordering::SeqCst);
     ALONE.store(devices.is_empty(), Ordering::SeqCst);
 
     let mut people: Vec<String> = devices.iter().map(|d| format_uuid(&d.user_id)).collect();

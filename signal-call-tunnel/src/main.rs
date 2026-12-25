@@ -371,10 +371,15 @@ fn main() -> Result<()> {
                             track: &Option<VideoTrack>,
                             cm: &mut CallManager<NativePlatform>,
                             last_sent: &mut bool| {
+        let auto_want = if group_client.is_some() {
+            peer_up && group::has_ready_remote()
+        } else {
+            peer_up
+        };
         let want = if !connected {
             false
         } else {
-            manual.unwrap_or(peer_up)
+            manual.unwrap_or(auto_want)
         };
         if want == *last_sent {
             return;
@@ -723,6 +728,9 @@ fn main() -> Result<()> {
                         Err(e) => error!("Failed to create pipe video sender: {}", e),
                     }
                 }
+                // Start outgoing group video muted until a remote participant has
+                // joined and completed media key exchange (avoids premature simulcast RTP).
+                outgoing_video_track.set_enabled(false);
                 active_video_track = Some(outgoing_video_track.clone());
                 let params = CreateGroupCallParams {
                     group_id,
@@ -747,6 +755,8 @@ fn main() -> Result<()> {
                             })
                             .collect();
                         call_manager.set_group_members(cid, gmembers);
+                        call_manager.set_outgoing_audio_muted(cid, false);
+                        call_manager.set_outgoing_video_muted(cid, true);
                         call_manager.connect(cid);
                         group::mark_join_requested();
                         call_manager.join(cid);
