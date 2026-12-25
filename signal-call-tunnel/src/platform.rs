@@ -28,6 +28,41 @@ pub enum PlatformEvent {
         state: String,
         reason: Option<String>,
     },
+    /// An opaque RingRTC call message for one user (group calls).
+    SendCallMessage {
+        recipient: UserId,
+        opaque: Vec<u8>,
+        urgent: bool,
+    },
+    /// An opaque RingRTC call message for the group (or `recipients` subset).
+    SendCallMessageToGroup {
+        group_id: Vec<u8>,
+        opaque: Vec<u8>,
+        urgent: bool,
+        recipients: Vec<UserId>,
+    },
+    /// Group call needs data from the parent: `"membershipProof"` or `"groupMembers"`.
+    GroupRequest {
+        what: &'static str,
+    },
+    /// Group call join/peek state transition.
+    GroupState {
+        state: String,
+        era_id: Option<String>,
+    },
+    /// Current participants in the group call.
+    GroupParticipants {
+        people: Vec<String>,
+        speaker: Option<String>,
+        camera: Option<String>,
+    },
+    /// Group ring update received from the server.
+    GroupRing {
+        group_id: Vec<u8>,
+        ring_id: i64,
+        sender_uuid: String,
+        update: String,
+    },
 }
 
 #[derive(Debug)]
@@ -109,6 +144,64 @@ impl PlatformEvent {
                     format!(r#"{{"type":"stateChange","state":"{}"}}"#, state)
                 }
             }
+            PlatformEvent::SendCallMessage {
+                recipient,
+                opaque,
+                urgent,
+            } => serde_json::json!({
+                "type": "sendCallMessage",
+                "recipientUuid": BASE64.encode(recipient),
+                "opaque": BASE64.encode(opaque),
+                "urgent": urgent,
+            })
+            .to_string(),
+            PlatformEvent::SendCallMessageToGroup {
+                group_id,
+                opaque,
+                urgent,
+                recipients,
+            } => serde_json::json!({
+                "type": "sendCallMessageToGroup",
+                "groupId": BASE64.encode(group_id),
+                "opaque": BASE64.encode(opaque),
+                "urgent": urgent,
+                "recipientUuids": recipients.iter().map(|r| BASE64.encode(r)).collect::<Vec<_>>(),
+            })
+            .to_string(),
+            PlatformEvent::GroupRequest { what } => {
+                serde_json::json!({"type": "request", "what": what}).to_string()
+            }
+            PlatformEvent::GroupState { state, era_id } => {
+                let mut obj = serde_json::json!({"type": "groupState", "state": state});
+                if let Some(era) = era_id {
+                    obj["eraId"] = serde_json::Value::String(era.clone());
+                }
+                obj.to_string()
+            }
+            PlatformEvent::GroupParticipants {
+                people,
+                speaker,
+                camera,
+            } => serde_json::json!({
+                "type": "groupParticipants",
+                "people": people,
+                "speaker": speaker,
+                "camera": camera,
+            })
+            .to_string(),
+            PlatformEvent::GroupRing {
+                group_id,
+                ring_id,
+                sender_uuid,
+                update,
+            } => serde_json::json!({
+                "type": "groupRing",
+                "groupId": BASE64.encode(group_id),
+                "ringId": ring_id,
+                "senderUuid": sender_uuid,
+                "update": update,
+            })
+            .to_string(),
         }
     }
 }
@@ -152,6 +245,57 @@ mod tests {
         };
         let json = parse_event_json(&event);
         assert_eq!(json["callMediaType"], "video");
+    }
+
+    #[test]
+    fn group_events_json() {
+        let req = parse_event_json(&PlatformEvent::GroupRequest {
+            what: "membershipProof",
+        });
+        assert_eq!(req["type"], "request");
+        assert_eq!(req["what"], "membershipProof");
+
+        let msg = parse_event_json(&PlatformEvent::SendCallMessage {
+            recipient: vec![1, 2, 3],
+            opaque: vec![4, 5],
+            urgent: true,
+        });
+        assert_eq!(msg["type"], "sendCallMessage");
+        assert_eq!(msg["urgent"], true);
+        assert_eq!(BASE64.decode(msg["recipientUuid"].as_str().unwrap()).unwrap(), vec![1, 2, 3]);
+
+        let gmsg = parse_event_json(&PlatformEvent::SendCallMessageToGroup {
+            group_id: vec![9, 8],
+            opaque: vec![7],
+            urgent: false,
+            recipients: vec![vec![1, 2]],
+        });
+        assert_eq!(gmsg["type"], "sendCallMessageToGroup");
+        assert_eq!(gmsg["recipientUuids"].as_array().unwrap().len(), 1);
+
+        let st = parse_event_json(&PlatformEvent::GroupState {
+            state: "PeekChanged".to_string(),
+            era_id: Some("era-1".to_string()),
+        });
+        assert_eq!(st["type"], "groupState");
+        assert_eq!(st["eraId"], "era-1");
+
+        let parts = parse_event_json(&PlatformEvent::GroupParticipants {
+            people: vec!["a".to_string()],
+            speaker: Some("a".to_string()),
+            camera: Some("a".to_string()),
+        });
+        assert_eq!(parts["type"], "groupParticipants");
+        assert_eq!(parts["people"][0], "a");
+
+        let ring = parse_event_json(&PlatformEvent::GroupRing {
+            group_id: vec![1, 2],
+            ring_id: 42,
+            sender_uuid: "u-1".to_string(),
+            update: "Requested".to_string(),
+        });
+        assert_eq!(ring["type"], "groupRing");
+        assert_eq!(ring["ringId"], 42);
     }
 
     #[test]
@@ -338,22 +482,31 @@ impl SignalingSender for TunnelSignalingSender {
 
     fn send_call_message(
         &self,
-        _recipient_id: UserId,
-        _message: Vec<u8>,
-        _urgency: group_call::SignalingMessageUrgency,
+        recipient_id: UserId,
+        message: Vec<u8>,
+        urgency: group_call::SignalingMessageUrgency,
     ) -> Result<()> {
-        // No-op for 1:1 calls
+        let _ = self.event_sender.send(PlatformEvent::SendCallMessage {
+            recipient: recipient_id,
+            opaque: message,
+            urgent: urgency == group_call::SignalingMessageUrgency::HandleImmediately,
+        });
         Ok(())
     }
 
     fn send_call_message_to_group(
         &self,
-        _group_id: group_call::GroupId,
-        _message: Vec<u8>,
-        _urgency: group_call::SignalingMessageUrgency,
-        _recipients_override: HashSet<UserId>,
+        group_id: group_call::GroupId,
+        message: Vec<u8>,
+        urgency: group_call::SignalingMessageUrgency,
+        recipients_override: HashSet<UserId>,
     ) -> Result<()> {
-        // No-op for 1:1 calls
+        let _ = self.event_sender.send(PlatformEvent::SendCallMessageToGroup {
+            group_id,
+            opaque: message,
+            urgent: urgency == group_call::SignalingMessageUrgency::HandleImmediately,
+            recipients: recipients_override.into_iter().collect(),
+        });
         Ok(())
     }
 
@@ -471,11 +624,86 @@ impl CallStateHandler for TunnelStateHandler {
     }
 }
 
-/// Implements GroupUpdateHandler -- all no-ops for 1:1 calls.
-pub struct TunnelGroupHandler;
+/// Implements GroupUpdateHandler, forwarding SFU group call events to the parent.
+pub struct TunnelGroupHandler {
+    pub event_sender: mpsc::Sender<PlatformEvent>,
+}
 
 impl GroupUpdateHandler for TunnelGroupHandler {
-    fn handle_group_update(&self, _update: GroupUpdate) -> Result<()> {
+    fn handle_group_update(&self, update: GroupUpdate) -> Result<()> {
+        match update {
+            GroupUpdate::RequestMembershipProof(_) => {
+                let _ = self.event_sender.send(PlatformEvent::GroupRequest {
+                    what: "membershipProof",
+                });
+            }
+            GroupUpdate::RequestGroupMembers(_) => {
+                let _ = self.event_sender.send(PlatformEvent::GroupRequest {
+                    what: "groupMembers",
+                });
+            }
+            GroupUpdate::JoinStateChanged(_, state) => {
+                let label = match state {
+                    group_call::JoinState::NotJoined(_) => {
+                        crate::group::set_joined(false);
+                        "NotJoined"
+                    }
+                    group_call::JoinState::Joining => "Joining",
+                    group_call::JoinState::Pending(_) => "Pending",
+                    group_call::JoinState::Joined(_) => {
+                        crate::group::set_joined(true);
+                        "Joined"
+                    }
+                };
+                info!("Group call join state: {}", label);
+                let _ = self.event_sender.send(PlatformEvent::GroupState {
+                    state: label.to_string(),
+                    era_id: None,
+                });
+            }
+            GroupUpdate::RemoteDeviceStatesChanged(_, devices) => {
+                let snap = crate::group::on_devices_changed(&devices);
+                let _ = self.event_sender.send(PlatformEvent::GroupParticipants {
+                    people: snap.people,
+                    speaker: snap.speaker,
+                    camera: snap.camera,
+                });
+            }
+            GroupUpdate::PeekChanged { peek_info, .. } => {
+                let _ = self.event_sender.send(PlatformEvent::GroupState {
+                    state: "PeekChanged".to_string(),
+                    era_id: peek_info.era_id,
+                });
+            }
+            GroupUpdate::Ring {
+                group_id,
+                ring_id,
+                sender_id,
+                update,
+            } => {
+                let _ = self.event_sender.send(PlatformEvent::GroupRing {
+                    group_id,
+                    ring_id: ring_id.into(),
+                    sender_uuid: crate::group::format_uuid(&sender_id),
+                    update: format!("{:?}", update),
+                });
+            }
+            GroupUpdate::Ended(_, reason, _) => {
+                crate::group::set_joined(false);
+                let _ = self.event_sender.send(PlatformEvent::StateChange {
+                    state: "Ended".to_string(),
+                    reason: Some(format!("{:?}", reason)),
+                });
+            }
+            GroupUpdate::LowBandwidthForVideo { recovered, .. } => {
+                if recovered {
+                    info!("Group call low bandwidth for video: recovered");
+                } else {
+                    warn!("Group call low bandwidth for video");
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 }

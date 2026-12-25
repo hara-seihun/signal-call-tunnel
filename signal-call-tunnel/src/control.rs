@@ -33,6 +33,61 @@ pub enum ControlMessage {
     Accept,
     Hangup,
     SetVideoEnabled { enabled: bool },
+    /// Join a Signal group call on the SFU instead of placing a 1:1 call.
+    JoinGroup {
+        group_id: Vec<u8>,
+        sfu_url: String,
+        self_uuid: Option<Vec<u8>>,
+        members: Vec<GroupMemberConfig>,
+    },
+    /// Ring the group's members (or one specific member when `recipient_uuid` is set).
+    Ring {
+        recipient_uuid: Option<Vec<u8>>,
+    },
+    /// Provide a fresh group membership proof requested by RingRTC.
+    MembershipProof {
+        proof: Vec<u8>,
+    },
+    /// Provide the group's member list requested by RingRTC.
+    GroupMembers {
+        members: Vec<GroupMemberConfig>,
+    },
+    /// Relay an incoming opaque RingRTC call message (group call media keys, etc.).
+    ReceivedCallMessage {
+        sender_uuid: Vec<u8>,
+        sender_device_id: u32,
+        opaque: Vec<u8>,
+        age_ms: u64,
+    },
+    /// Leave the active SFU group call.
+    LeaveGroup,
+}
+
+/// One group member entry: 16-byte ACI UUID and its group-encrypted ciphertext member id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberConfig {
+    pub user_id: Vec<u8>,
+    pub member_id: Vec<u8>,
+}
+
+fn decode_b64(val: &Value) -> Vec<u8> {
+    BASE64
+        .decode(val.as_str().unwrap_or(""))
+        .unwrap_or_default()
+}
+
+fn parse_group_members(val: &Value) -> Vec<GroupMemberConfig> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let user_id = BASE64.decode(m["uuid"].as_str()?).ok()?;
+                    let member_id = BASE64.decode(m["memberId"].as_str()?).ok()?;
+                    Some(GroupMemberConfig { user_id, member_id })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +182,33 @@ pub fn parse_message(line: &str) -> Result<ControlMessage> {
         "setVideoEnabled" => Ok(ControlMessage::SetVideoEnabled {
             enabled: v["enabled"].as_bool().unwrap_or(false),
         }),
+        "joinGroup" => Ok(ControlMessage::JoinGroup {
+            group_id: decode_b64(&v["groupId"]),
+            sfu_url: v["sfuUrl"]
+                .as_str()
+                .unwrap_or("https://sfu.voip.signal.org")
+                .to_string(),
+            self_uuid: v["selfUuid"].as_str().and_then(|s| BASE64.decode(s).ok()),
+            members: parse_group_members(&v["members"]),
+        }),
+        "ring" => Ok(ControlMessage::Ring {
+            recipient_uuid: v["recipientUuid"]
+                .as_str()
+                .and_then(|s| BASE64.decode(s).ok()),
+        }),
+        "membershipProof" => Ok(ControlMessage::MembershipProof {
+            proof: decode_b64(&v["proof"]),
+        }),
+        "groupMembers" => Ok(ControlMessage::GroupMembers {
+            members: parse_group_members(&v["members"]),
+        }),
+        "receivedCallMessage" => Ok(ControlMessage::ReceivedCallMessage {
+            sender_uuid: decode_b64(&v["senderUuid"]),
+            sender_device_id: v["senderDeviceId"].as_u64().unwrap_or(1) as u32,
+            opaque: decode_b64(&v["opaque"]),
+            age_ms: v["age"].as_u64().unwrap_or(0),
+        }),
+        "leaveGroup" => Ok(ControlMessage::LeaveGroup),
         _ => bail!("unknown message type: {}", msg_type),
     }
 }
@@ -186,6 +268,71 @@ mod tests {
             ControlMessage::SetVideoEnabled { enabled } => assert!(enabled),
             _ => panic!("expected SetVideoEnabled, got {:?}", msg),
         }
+    }
+
+    #[test]
+    fn parse_join_group_and_members() {
+        let json = r#"{
+            "type": "joinGroup",
+            "groupId": "AQID",
+            "sfuUrl": "https://sfu.voip.signal.org",
+            "selfUuid": "BAUG",
+            "members": [{"uuid": "BwgJ", "memberId": "CgsM"}]
+        }"#;
+        match parse_message(json).unwrap() {
+            ControlMessage::JoinGroup {
+                group_id,
+                sfu_url,
+                self_uuid,
+                members,
+            } => {
+                assert_eq!(group_id, vec![1, 2, 3]);
+                assert_eq!(sfu_url, "https://sfu.voip.signal.org");
+                assert_eq!(self_uuid, Some(vec![4, 5, 6]));
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].user_id, vec![7, 8, 9]);
+                assert_eq!(members[0].member_id, vec![10, 11, 12]);
+            }
+            other => panic!("expected JoinGroup, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_group_ring_proof_and_call_message() {
+        assert!(matches!(
+            parse_message(r#"{"type":"ring"}"#).unwrap(),
+            ControlMessage::Ring { recipient_uuid: None }
+        ));
+        assert!(matches!(
+            parse_message(r#"{"type":"ring","recipientUuid":"AQID"}"#).unwrap(),
+            ControlMessage::Ring { recipient_uuid: Some(u) } if u == vec![1, 2, 3]
+        ));
+        assert!(matches!(
+            parse_message(r#"{"type":"membershipProof","proof":"BAUG"}"#).unwrap(),
+            ControlMessage::MembershipProof { proof } if proof == vec![4, 5, 6]
+        ));
+        match parse_message(
+            r#"{"type":"receivedCallMessage","senderUuid":"AQID","senderDeviceId":2,"opaque":"BAUG","age":50}"#,
+        )
+        .unwrap()
+        {
+            ControlMessage::ReceivedCallMessage {
+                sender_uuid,
+                sender_device_id,
+                opaque,
+                age_ms,
+            } => {
+                assert_eq!(sender_uuid, vec![1, 2, 3]);
+                assert_eq!(sender_device_id, 2);
+                assert_eq!(opaque, vec![4, 5, 6]);
+                assert_eq!(age_ms, 50);
+            }
+            other => panic!("expected ReceivedCallMessage, got {:?}", other),
+        }
+        assert!(matches!(
+            parse_message(r#"{"type":"leaveGroup"}"#).unwrap(),
+            ControlMessage::LeaveGroup
+        ));
     }
 
     #[test]

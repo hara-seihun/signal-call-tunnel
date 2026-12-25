@@ -1,12 +1,13 @@
 mod config;
 mod control;
+mod group;
 mod platform;
 mod pipe_audio;
 mod pipe_video;
 
 use std::io::BufRead;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -15,8 +16,12 @@ use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 
 use ringrtc::common::{CallConfig, CallId, CallMediaType, DataMode, DeviceId};
-use ringrtc::core::{call_manager::CallManager, signaling};
+use ringrtc::core::{
+    call_manager::{CallManager, CreateGroupCallParams},
+    group_call, signaling,
+};
 use ringrtc::lite::http;
+use ringrtc::lite::sfu::GroupMember;
 use ringrtc::native::{NativeCallContext, NativePlatform, PeerId};
 use ringrtc::virtual_audio::VirtualAudioDevicePair;
 use ringrtc::webrtc::{
@@ -51,13 +56,71 @@ impl VideoSink for NullVideoSink {
     }
 }
 
-/// Dummy HTTP client for CallManager (no SFU needed for 1:1 calls).
-#[derive(Clone)]
-struct NullHttpClient;
+/// HTTP client callback dispatcher registered once `CallManager` is initialized.
+static SFU_HTTP: OnceLock<http::DelegatingClient> = OnceLock::new();
 
-impl http::Delegate for NullHttpClient {
-    fn send_request(&self, _request_id: u32, _request: http::Request) {
-        // No-op -- no group call SFU requests
+/// HTTPS client for Signal group call SFU requests, pinned exclusively to Signal's root CA.
+#[derive(Clone)]
+struct SfuHttpClient;
+
+impl http::Delegate for SfuHttpClient {
+    fn send_request(&self, request_id: u32, request: http::Request) {
+        std::thread::spawn(move || {
+            let response = execute_sfu_request(request);
+            if let Some(client) = SFU_HTTP.get() {
+                client.received_response(request_id, response);
+            }
+        });
+    }
+}
+
+fn execute_sfu_request(request: http::Request) -> Option<http::Response> {
+    if !request.url.starts_with("https://") {
+        error!("SFU: refusing non-HTTPS request");
+        return None;
+    }
+    static SIGNAL_ROOT: &[u8] = include_bytes!("signal-root.der");
+    let roots = ureq::tls::RootCerts::Specific(Arc::new(vec![
+        ureq::tls::Certificate::from_der(SIGNAL_ROOT),
+    ]));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+
+    let mut builder = match request.method {
+        http::Method::Get => agent.get(&request.url).force_send_body(),
+        http::Method::Delete => agent.delete(&request.url).force_send_body(),
+        http::Method::Put => agent.put(&request.url),
+        http::Method::Post => agent.post(&request.url),
+    };
+    for (k, v) in &request.headers {
+        builder = builder.header(k, v);
+    }
+    let result = match request.body {
+        Some(body) => builder.send(&body[..]),
+        None => builder.send_empty(),
+    };
+    match result {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_to_vec()
+                .unwrap_or_default();
+            Some(http::Response {
+                status: code.into(),
+                body,
+            })
+        }
+        Err(e) => {
+            error!("SFU request failed: {}", e);
+            None
+        }
     }
 }
 
@@ -238,7 +301,9 @@ fn main() -> Result<()> {
     let state_handler = Box::new(TunnelStateHandler {
         event_sender: event_sender.clone(),
     });
-    let group_handler = Box::new(TunnelGroupHandler);
+    let group_handler = Box::new(TunnelGroupHandler {
+        event_sender: event_sender.clone(),
+    });
 
     let platform = NativePlatform::new(
         pcf.clone(),
@@ -248,8 +313,10 @@ fn main() -> Result<()> {
         group_handler,
     );
 
-    let http_client = http::DelegatingClient::new(NullHttpClient);
+    let http_client = http::DelegatingClient::new(SfuHttpClient);
+    let _ = SFU_HTTP.set(http_client.clone());
     let mut call_manager = CallManager::new(platform, http_client)?;
+    let mut active_group_client: Option<group_call::ClientId> = None;
 
     // Peer ID is set by the first createOutgoingCall or receivedOffer message.
     let mut active_peer_id = PeerId::from("remote");
@@ -275,12 +342,22 @@ fn main() -> Result<()> {
     let call_connected_evt = Arc::clone(&call_connected);
     std::thread::spawn(move || {
         for event in event_receiver {
-            if let PlatformEvent::StateChange { ref state, .. } = event {
-                if state == "Connected" {
-                    call_connected_evt.store(true, Ordering::SeqCst);
-                } else if state == "Ended" || state == "Rejected" {
-                    call_connected_evt.store(false, Ordering::SeqCst);
+            match &event {
+                PlatformEvent::StateChange { state, .. } => {
+                    if state == "Connected" {
+                        call_connected_evt.store(true, Ordering::SeqCst);
+                    } else if state == "Ended" || state == "Rejected" {
+                        call_connected_evt.store(false, Ordering::SeqCst);
+                    }
                 }
+                PlatformEvent::GroupState { state, .. } => {
+                    if state == "Joined" {
+                        call_connected_evt.store(true, Ordering::SeqCst);
+                    } else if state == "NotJoined" {
+                        call_connected_evt.store(false, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
             }
             control_writer.send_event(&event);
         }
@@ -288,11 +365,12 @@ fn main() -> Result<()> {
 
     // Helper: push outgoing video track + SenderStatus transition when state changes.
     let sync_video_state = |connected: bool,
-                                peer_up: bool,
-                                manual: Option<bool>,
-                                track: &Option<VideoTrack>,
-                                cm: &mut CallManager<NativePlatform>,
-                                last_sent: &mut bool| {
+                            peer_up: bool,
+                            manual: Option<bool>,
+                            group_client: Option<group_call::ClientId>,
+                            track: &Option<VideoTrack>,
+                            cm: &mut CallManager<NativePlatform>,
+                            last_sent: &mut bool| {
         let want = if !connected {
             false
         } else {
@@ -305,19 +383,24 @@ fn main() -> Result<()> {
             t.set_enabled(want);
         }
         if connected {
-            match cm.active_connection() {
-                Ok(mut conn) => {
-                    let status = signaling::SenderStatus {
-                        video_enabled: Some(want),
-                        ..Default::default()
-                    };
-                    if let Err(e) = conn.update_sender_status(status) {
-                        warn!("pipe video: failed to update sender status (video={}): {}", want, e);
-                    } else {
-                        info!("pipe video: set outgoing video enabled={}", want);
+            if let Some(cid) = group_client {
+                cm.set_outgoing_video_muted(cid, !want);
+                info!("pipe video: set group outgoing video enabled={}", want);
+            } else {
+                match cm.active_connection() {
+                    Ok(mut conn) => {
+                        let status = signaling::SenderStatus {
+                            video_enabled: Some(want),
+                            ..Default::default()
+                        };
+                        if let Err(e) = conn.update_sender_status(status) {
+                            warn!("pipe video: failed to update sender status (video={}): {}", want, e);
+                        } else {
+                            info!("pipe video: set outgoing video enabled={}", want);
+                        }
                     }
+                    Err(e) => warn!("pipe video: no active connection for video status update: {}", e),
                 }
-                Err(e) => warn!("pipe video: no active connection for video status update: {}", e),
             }
         }
         *last_sent = want;
@@ -327,13 +410,43 @@ fn main() -> Result<()> {
     loop {
         if terminate.load(Ordering::Relaxed) {
             info!("Received SIGTERM, exiting cleanly");
+            if let Some(cid) = active_group_client.take() {
+                call_manager.leave(cid);
+                call_manager.disconnect(cid);
+                std::thread::sleep(Duration::from_millis(300));
+            }
             break;
+        }
+        // In group calls, forward active-speaker video subscription changes to the SFU
+        // and leave cleanly if nobody else remains after joining.
+        if let Some(cid) = active_group_client {
+            if let Some(demux_ids) = group::take_video_wanted() {
+                let reqs = demux_ids
+                    .into_iter()
+                    .map(|demux_id| group_call::VideoRequest {
+                        demux_id,
+                        width: video_width as u16,
+                        height: video_height as u16,
+                        framerate: Some(video_fps as u16),
+                    })
+                    .collect();
+                call_manager.request_video(cid, reqs, video_height as u16);
+            }
+            if group::is_alone() {
+                info!("Group call is empty, leaving cleanly");
+                call_manager.leave(cid);
+                call_manager.disconnect(cid);
+                call_connected.store(false, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                break;
+            }
         }
         if video_mode == VideoMode::Pipe || manual_video_override.is_some() {
             sync_video_state(
                 call_connected.load(Ordering::SeqCst),
                 video_peer_connected.load(Ordering::SeqCst),
                 manual_video_override,
+                active_group_client,
                 &active_video_track,
                 &mut call_manager,
                 &mut video_enabled_sent,
@@ -552,12 +665,159 @@ fn main() -> Result<()> {
                     call_connected.load(Ordering::SeqCst),
                     video_peer_connected.load(Ordering::SeqCst),
                     manual_video_override,
+                    active_group_client,
                     &active_video_track,
                     &mut call_manager,
                     &mut video_enabled_sent,
                 );
             }
+            ControlMessage::JoinGroup {
+                group_id,
+                sfu_url,
+                self_uuid,
+                members,
+            } => {
+                group::mark_group_mode();
+                if let Some(uuid) = self_uuid
+                    && let Err(e) = call_manager.set_self_uuid(uuid)
+                {
+                    warn!("Failed to set self UUID for group call: {}", e);
+                }
+                let outgoing_audio_track = match pcf.create_outgoing_audio_track() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        error!("Failed to create group audio track: {}", e);
+                        continue;
+                    }
+                };
+                let outgoing_video_source = match pcf.create_outgoing_video_source() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        error!("Failed to create group video source: {}", e);
+                        continue;
+                    }
+                };
+                let outgoing_video_track =
+                    match pcf.create_outgoing_video_track(&outgoing_video_source) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            error!("Failed to create group video track: {}", e);
+                            continue;
+                        }
+                    };
+                if video_mode == VideoMode::Pipe {
+                    outgoing_video_source.adapt_output_format(
+                        video_width as u16,
+                        video_height as u16,
+                        video_fps,
+                    );
+                    match PipeVideoSender::new(
+                        config.pipe_video_socket_path(),
+                        video_width,
+                        video_height,
+                        outgoing_video_source.clone(),
+                        Arc::clone(&call_connected),
+                        Arc::clone(&video_peer_connected),
+                    ) {
+                        Ok(sender) => _video_sender = Some(sender),
+                        Err(e) => error!("Failed to create pipe video sender: {}", e),
+                    }
+                }
+                active_video_track = Some(outgoing_video_track.clone());
+                let params = CreateGroupCallParams {
+                    group_id,
+                    sfu_url,
+                    hkdf_extra_info: Vec::new(),
+                    audio_levels_interval: None,
+                    dred_duration: 0,
+                    svc_config: None,
+                    peer_connection_factory: Some(pcf.clone()),
+                    outgoing_audio_track,
+                    outgoing_video_track,
+                    incoming_video_sink: Some(Box::new(NullVideoSink)),
+                };
+                match call_manager.create_group_call_client(params) {
+                    Ok(cid) => {
+                        active_group_client = Some(cid);
+                        let gmembers = members
+                            .into_iter()
+                            .map(|m| GroupMember {
+                                user_id: m.user_id,
+                                member_id: m.member_id,
+                            })
+                            .collect();
+                        call_manager.set_group_members(cid, gmembers);
+                        call_manager.connect(cid);
+                        group::mark_join_requested();
+                        call_manager.join(cid);
+                        info!("Joining group call client_id={}", cid);
+                    }
+                    Err(e) => {
+                        error!("Failed to create group call client: {}", e);
+                        control.writer.send_line(&format!(
+                            r#"{{"type":"error","message":"failed to create group call client: {}"}}"#,
+                            e
+                        ));
+                    }
+                }
+            }
+            ControlMessage::Ring { recipient_uuid } => {
+                if let Some(cid) = active_group_client {
+                    call_manager.group_ring(cid, recipient_uuid);
+                } else {
+                    warn!("Ignoring ring command: no active group call");
+                }
+            }
+            ControlMessage::MembershipProof { proof } => {
+                if let Some(cid) = active_group_client {
+                    call_manager.set_membership_proof(cid, proof);
+                }
+            }
+            ControlMessage::GroupMembers { members } => {
+                if let Some(cid) = active_group_client {
+                    let gmembers = members
+                        .into_iter()
+                        .map(|m| GroupMember {
+                            user_id: m.user_id,
+                            member_id: m.member_id,
+                        })
+                        .collect();
+                    call_manager.set_group_members(cid, gmembers);
+                }
+            }
+            ControlMessage::ReceivedCallMessage {
+                sender_uuid,
+                sender_device_id,
+                opaque,
+                age_ms,
+            } => {
+                call_manager.received_call_message(
+                    sender_uuid,
+                    sender_device_id as DeviceId,
+                    local_device_id,
+                    opaque,
+                    Duration::from_millis(age_ms),
+                );
+            }
+            ControlMessage::LeaveGroup => {
+                if let Some(cid) = active_group_client.take() {
+                    info!("Leaving group call client_id={}", cid);
+                    call_manager.leave(cid);
+                    call_manager.disconnect(cid);
+                    call_connected.store(false, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                    break;
+                }
+            }
             ControlMessage::Hangup => {
+                if let Some(cid) = active_group_client.take() {
+                    info!("Leaving group call on hangup client_id={}", cid);
+                    call_manager.leave(cid);
+                    call_manager.disconnect(cid);
+                    call_connected.store(false, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                    break;
+                }
                 info!("Hanging up");
                 call_manager.hangup();
                 // Give time for hangup to be sent
