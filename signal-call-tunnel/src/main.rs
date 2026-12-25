@@ -210,6 +210,7 @@ fn main() -> Result<()> {
 
     let video_mode = config.resolve_video_mode();
     let (video_width, video_height, video_fps) = config.resolve_video_params();
+    let recv_video = config.resolve_recv_video();
     let video_report = match video_mode {
         VideoMode::Pipe => {
             let path = config.pipe_video_socket_path();
@@ -332,6 +333,7 @@ fn main() -> Result<()> {
 
     let call_connected = Arc::new(AtomicBool::new(false));
     let video_peer_connected = Arc::new(AtomicBool::new(false));
+    let video_send_active = Arc::new(AtomicBool::new(false));
     let mut active_video_track: Option<VideoTrack> = None;
     let mut _video_sender: Option<PipeVideoSender> = None;
     let mut video_enabled_sent = false;
@@ -369,6 +371,7 @@ fn main() -> Result<()> {
                             manual: Option<bool>,
                             group_client: Option<group_call::ClientId>,
                             track: &Option<VideoTrack>,
+                            send_active: &Arc<AtomicBool>,
                             cm: &mut CallManager<NativePlatform>,
                             last_sent: &mut bool| {
         let auto_want = if group_client.is_some() {
@@ -381,6 +384,7 @@ fn main() -> Result<()> {
         } else {
             manual.unwrap_or(auto_want)
         };
+        send_active.store(want, Ordering::SeqCst);
         if want == *last_sent {
             return;
         }
@@ -426,16 +430,20 @@ fn main() -> Result<()> {
         // and leave cleanly if nobody else remains after joining.
         if let Some(cid) = active_group_client {
             if let Some(demux_ids) = group::take_video_wanted() {
-                let reqs = demux_ids
-                    .into_iter()
-                    .map(|demux_id| group_call::VideoRequest {
-                        demux_id,
-                        width: video_width as u16,
-                        height: video_height as u16,
-                        framerate: Some(video_fps as u16),
-                    })
-                    .collect();
-                call_manager.request_video(cid, reqs, video_height as u16);
+                if recv_video {
+                    let reqs = demux_ids
+                        .into_iter()
+                        .map(|demux_id| group_call::VideoRequest {
+                            demux_id,
+                            width: video_width as u16,
+                            height: video_height as u16,
+                            framerate: Some(video_fps as u16),
+                        })
+                        .collect();
+                    call_manager.request_video(cid, reqs, video_height as u16);
+                } else {
+                    debug!("Skipping SFU request_video (recv_video=false)");
+                }
             }
             if group::is_alone() {
                 info!("Group call is empty, leaving cleanly");
@@ -453,6 +461,7 @@ fn main() -> Result<()> {
                 manual_video_override,
                 active_group_client,
                 &active_video_track,
+                &video_send_active,
                 &mut call_manager,
                 &mut video_enabled_sent,
             );
@@ -543,7 +552,7 @@ fn main() -> Result<()> {
                         video_width,
                         video_height,
                         outgoing_video_source.clone(),
-                        Arc::clone(&call_connected),
+                        Arc::clone(&video_send_active),
                         Arc::clone(&video_peer_connected),
                     ) {
                         Ok(sender) => {
@@ -672,6 +681,7 @@ fn main() -> Result<()> {
                     manual_video_override,
                     active_group_client,
                     &active_video_track,
+                    &video_send_active,
                     &mut call_manager,
                     &mut video_enabled_sent,
                 );
@@ -721,7 +731,7 @@ fn main() -> Result<()> {
                         video_width,
                         video_height,
                         outgoing_video_source.clone(),
-                        Arc::clone(&call_connected),
+                        Arc::clone(&video_send_active),
                         Arc::clone(&video_peer_connected),
                     ) {
                         Ok(sender) => _video_sender = Some(sender),
@@ -760,7 +770,7 @@ fn main() -> Result<()> {
                         call_manager.connect(cid);
                         group::mark_join_requested();
                         call_manager.join(cid);
-                        info!("Joining group call client_id={}", cid);
+                        info!("Joining group call client_id={} (recv_video={})", cid, recv_video);
                     }
                     Err(e) => {
                         error!("Failed to create group call client: {}", e);

@@ -27,6 +27,10 @@ pub struct Config {
     /// Outgoing pipe video frame rate in fps (defaults to 10).
     #[serde(default)]
     pub video_fps: Option<u8>,
+    /// Whether to request/decode incoming video streams in SFU group calls (defaults to true).
+    /// Headless endpoints (e.g. doorbells with no display) can set this to `false` to save CPU.
+    #[serde(default)]
+    pub recv_video: Option<bool>,
 }
 
 /// Which audio backend the tunnel drives for a call.
@@ -55,6 +59,8 @@ pub const VIDEO_MODE_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_MODE";
 pub const VIDEO_WIDTH_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_WIDTH";
 pub const VIDEO_HEIGHT_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_HEIGHT";
 pub const VIDEO_FPS_ENV: &str = "SIGNAL_CALL_TUNNEL_VIDEO_FPS";
+/// Environment variable controlling whether incoming SFU group video is requested (`true`/`false`).
+pub const RECV_VIDEO_ENV: &str = "SIGNAL_CALL_TUNNEL_RECV_VIDEO";
 /// Environment variable for the directory that holds pipe-mode sockets.
 pub const SOCKET_DIR_ENV: &str = "SIGNAL_CALL_TUNNEL_SOCKET_DIR";
 
@@ -129,6 +135,22 @@ impl Config {
             .or_else(|| std::env::var(VIDEO_FPS_ENV).ok()?.parse().ok())
             .unwrap_or(DEFAULT_VIDEO_FPS);
         (width, height, fps)
+    }
+
+    /// Whether to request/decode incoming video in SFU group calls.
+    /// Explicit `recv_video` takes precedence, then [`RECV_VIDEO_ENV`], otherwise `true`.
+    #[must_use]
+    pub fn resolve_recv_video(&self) -> bool {
+        if let Some(v) = self.recv_video {
+            return v;
+        }
+        match std::env::var(RECV_VIDEO_ENV) {
+            Ok(s) => !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ),
+            Err(_) => true,
+        }
     }
 }
 
@@ -213,7 +235,18 @@ mod tests {
             video_width: None,
             video_height: None,
             video_fps: None,
+            recv_video: None,
         }
+    }
+
+    #[test]
+    fn recv_video_defaults_true_and_respects_config() {
+        let mut c = config_with_mode(Some("pipe"));
+        assert!(c.resolve_recv_video());
+        c.recv_video = Some(false);
+        assert!(!c.resolve_recv_video());
+        c.recv_video = Some(true);
+        assert!(c.resolve_recv_video());
     }
 
     #[test]
